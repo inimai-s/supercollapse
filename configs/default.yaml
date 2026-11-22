@@ -16,6 +16,7 @@ wandb_mode: online
 arch: transformer
 shuffle: false
 seed: 0
+precision: tf32  # set bf16 for faster compute (Transformer only)
 
 model: # GPT2-small (124M params)
   base_D: 128  # model/embed dim  = qkv dim
@@ -29,8 +30,9 @@ model: # GPT2-small (124M params)
   embed_init_std: 0.1
   init_std_mult: 1
   fsdp_enabled: false
-  dtype: null
+  dtype: null  # set automatically from `precision`
   scale_by_depth: true
+  flash_attn: false  # cuDNN flash attention; requires precision=bf16 and an NVIDIA GPU
 opt:
   B: 512  # batch size for both training and validation
   B_max: 16384 # max micro batch size to determine when to use gradient accumulation

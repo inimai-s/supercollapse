@@ -24,12 +24,13 @@ class TransformerDecoder(nnx.Module):
   @nnx.jit
   def get_features_and_logits(self, x):
     h = self.get_features(x)
-    return h, self.readout(self.out_ln(h))
+    return h, self.readout(self.out_ln(h)).astype(jnp.float32)
 
   def __call__(self, x):  # [B, S]
     h = self.get_features(x)
     h = self.out_ln(h)
-    return self.readout(h)  # [B, S, O] where O is either cfg.O or cfg.V
+    # logits (and hence the loss) are always float32, also under bf16 mixed precision
+    return self.readout(h).astype(jnp.float32)  # [B, S, O] where O is either cfg.O or cfg.V
 
 
 class Attention(nnx.Module):
@@ -38,6 +39,11 @@ class Attention(nnx.Module):
     self.num_heads = cfg.D // cfg.dh
     self.head_dim = cfg.dh
     self.scale = (1 / self.head_dim) ** 0.5
+    # cuDNN flash attention: NVIDIA GPU + bf16 only, and always causal
+    self.flash_attn = cfg.flash_attn
+    if self.flash_attn:
+      assert cfg.dtype is not None and jnp.dtype(cfg.dtype) == jnp.bfloat16, \
+          'flash_attn needs precision=bf16 (cuDNN flash attention does not support float32)'
     # D x D projection matrices
     self.query_proj = nnx.Linear(cfg.D, cfg.D, use_bias=False, kernel_init=fsdp_init('attn_proj', cfg), dtype=cfg.dtype, rngs=rngs)
     self.key_proj = nnx.Linear(cfg.D, cfg.D, use_bias=False, kernel_init=fsdp_init('attn_proj', cfg), dtype=cfg.dtype, rngs=rngs)
@@ -63,11 +69,18 @@ class Attention(nnx.Module):
     q = self.q_norm(q)
     k = self.k_norm(k)
     
-    attn_scores = jnp.einsum('bhsd,bhtd->bhst', q, k) * self.scale
-    if mask is not None: attn_scores = jnp.where(mask, attn_scores, jnp.finfo(attn_scores.dtype).min)
-    
-    attn_probs = jax.nn.softmax(attn_scores, axis=-1)
-    out = jnp.einsum('bhst,bhtd->bhsd', attn_probs, v)
+    if self.flash_attn:
+      # jax expects [B, S, H, d]
+      out = jax.nn.dot_product_attention(
+          q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3),
+          scale=self.scale, is_causal=True, implementation='cudnn').transpose(0, 2, 1, 3)
+    else:
+      attn_scores = jnp.einsum('bhsd,bhtd->bhst', q, k) * self.scale
+      if mask is not None: attn_scores = jnp.where(mask, attn_scores, jnp.finfo(attn_scores.dtype).min)
+      
+      # softmax in float32 also under bf16 (as torch autocast does); both casts are no-ops otherwise
+      attn_probs = jax.nn.softmax(attn_scores.astype(jnp.float32), axis=-1).astype(v.dtype)
+      out = jnp.einsum('bhst,bhtd->bhsd', attn_probs, v)
     
     out = out.transpose(0, 2, 1, 3).reshape(B, S, D)
     

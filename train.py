@@ -43,7 +43,17 @@ def eval_features_and_logits(features, logits, prev_features, prev_logits):
   return {'h': jnp.sqrt(jnp.mean(features**2)), 'dh': jnp.sqrt(jnp.mean(delta_features**2)),
           'f': jnp.sqrt(jnp.mean(logits**2)), 'df': jnp.sqrt(jnp.mean(delta_logits**2))}
 
+def setup_precision(cfg: DictConfig):
+  """Apply cfg.precision. Must run before anything is traced."""
+  assert cfg.precision in ('tf32', 'bf16'), f'unknown precision: {cfg.precision}'
+  # tf32 needs no setup: float32 matmuls already run in TensorFloat-32 by default
+  # in JAX on NVIDIA GPUs (and in plain float32 on CPU).
+  if cfg.precision == 'bf16':
+    assert cfg.arch == 'transformer', 'precision=bf16 is only implemented for the transformer'
+    cfg.model.dtype = 'bfloat16'
+
 def train_and_evaluate(cfg: DictConfig):
+  setup_precision(cfg)
   tokens_per_step = cfg.opt.B * cfg.model.L
   if cfg.opt.B_max is None:
     B_micro = cfg.opt.B
