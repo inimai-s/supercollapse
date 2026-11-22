@@ -31,7 +31,8 @@ model: # GPT2-small (124M params)
   init_std_mult: 1
   fsdp_enabled: false
   dtype: null  # set automatically from `precision`
-  scale_by_depth: true
+  scale_by_depth: true  # MLP only
+  branch_scale: one  # transformer residual branch multiplier: one | inv_depth (1 / N) | inv_sqrt_depth (1 / sqrt(N))
   flash_attn: false  # cuDNN flash attention; requires precision=bf16 and an NVIDIA GPU
 opt:
   B: 512  # batch size for both training and validation

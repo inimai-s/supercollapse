@@ -93,7 +93,7 @@ class TransformerBlock(nnx.Module):
     self.attn = Attention(cfg, rngs)
     self.ln2 = nnx.RMSNorm(cfg.D, use_scale=False, dtype=cfg.dtype, rngs=rngs)
     self.mlp = Mlp(cfg, rngs)
-    self.branch_multiplier = 1 / (cfg.N / 3) if cfg.scale_by_depth else 1
+    self.branch_multiplier = {'one': 1, 'inv_depth': 1 / cfg.N, 'inv_sqrt_depth': cfg.N ** -0.5}[cfg.branch_scale]
     
   def __call__(self, x):  # [B, S, D]
     h = self.ln1(x)
