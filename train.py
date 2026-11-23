@@ -13,6 +13,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 from omegaconf.dictconfig import DictConfig
 import pickle
+import json
 from math import prod
 from functools import partial
 from optax import scale_by_adam
@@ -219,12 +220,35 @@ def train_and_evaluate(cfg: DictConfig):
   
   eval_step = nnx.jit(partial(eval_step_fn, sqrt_P_inv=scale_by_sqrt_preconditioner_fn, loss_and_grad_fn=loss_and_grad_fn))
 
-  # start wandb
+  @jax.jit
+  def test_loss_fn(param, dataset):
+    """Mean loss over the validation batches, without the gradient statistics of eval_step."""
+    return jax.lax.map(lambda batch: batch_loss_fn(nnx.merge(graphdef, param), batch), dataset).mean()
+
+  @jax.jit
+  def ema_update(ema_param, param, step):
+    """Power-function EMA (Karras et al. 2024): the average of step t weights step s like (s / t)^ema_gamma."""
+    beta = (1 - 1 / (step + 1)) ** (cfg.ema_gamma + 1)
+    return jax.tree.map(lambda ema_leaf, leaf: ema_leaf + (1 - beta) * (leaf - ema_leaf), ema_param, param)
+
+  # start wandb and the local log
+  config = utils.flatten_dict(cfg)
+  config['num_params'] = num_params
+  config = {k.split('/')[-1]: v for k, v in config.items()}
   if cfg.wandb_project is not None:
-    config = utils.flatten_dict(cfg)
-    config['num_params'] = num_params
-    config = {k.split('/')[-1]: v for k, v in config.items()}
     wandb.init(project=cfg.wandb_project, config=config, mode=cfg.wandb_mode, tags=[cfg.wandb_tag])
+  log_file = None
+  if cfg.log_path is not None:
+    os.makedirs(os.path.dirname(cfg.log_path) or '.', exist_ok=True)
+    log_file = open(cfg.log_path, 'w')
+    log_file.write(json.dumps({'config': config}) + '\n')
+
+  def log_metrics(metrics):
+    """Log a row of metrics to wandb and to the local JSON-lines file."""
+    if cfg.wandb_project is not None: wandb.log(metrics)
+    if log_file is not None:
+      log_file.write(json.dumps({name: float(value) for name, value in metrics.items()}) + '\n')
+      log_file.flush()
 
   # training loop
   pending_train_metrics = None
@@ -232,6 +256,7 @@ def train_and_evaluate(cfg: DictConfig):
   tau = 0
   prev_features = None
   prev_logits = None
+  ema_params = None
   pbar = tqdm(range(num_train_steps))
   
   eval_steps = set(
@@ -246,15 +271,18 @@ def train_and_evaluate(cfg: DictConfig):
       tokens_seen = step*tokens_per_step
       compute_spent = 6 * tokens_seen * num_params
       if pending_eval_metrics is not None:
-        if cfg.wandb_project is not None: wandb.log(pending_eval_metrics)
+        log_metrics(pending_eval_metrics)
         pending_eval_metrics = None
 
       # eval step at linearly spaced intervals
       if step in eval_steps or ((step+1) == num_train_steps):
-        opt_state = get_optimizer_state(optimizer)
         _, params = nnx.split(model, nnx.Param)
-
-        pending_eval_metrics = eval_step(params, ds_valid, opt_state)
+        if cfg.eval_grad_stats:
+          pending_eval_metrics = eval_step(params, ds_valid, get_optimizer_state(optimizer))
+        else:
+          pending_eval_metrics = {'test_loss': test_loss_fn(params, ds_valid)}
+        if cfg.ema_gamma is not None:
+          pending_eval_metrics['ema_test_loss'] = test_loss_fn(params if ema_params is None else ema_params, ds_valid)
         features, logits = model.get_features_and_logits(get_in_out(ds_valid[0])[0])
         if prev_features is not None and prev_logits is not None:
           pending_feature_metrics = eval_features_and_logits(features, logits, prev_features, prev_logits)
@@ -269,6 +297,9 @@ def train_and_evaluate(cfg: DictConfig):
       micro_batches = [jax.device_put(next(get_batch_train), data_sharding)
                       for _ in range(accum_steps)]
       train_metrics = train_step(optimizer, micro_batches)
+      if cfg.ema_gamma is not None:
+        _, params = nnx.split(model, nnx.Param)
+        ema_params = params if ema_params is None else ema_update(ema_params, params, step)
       train_metrics |= {'step': step, 'tokens': tokens_seen,
                         'compute': compute_spent, 'tau': tau, 'lr': lr_t}
       tau += lr_t
@@ -276,8 +307,10 @@ def train_and_evaluate(cfg: DictConfig):
       # async logging
       if pending_train_metrics is not None:
         pbar.set_postfix_str(f'L={pending_train_metrics["train_loss"]:.2f}')
+        log_metrics(pending_train_metrics)
       pending_train_metrics = train_metrics
 
-    if cfg.wandb_project is not None:
-      wandb.log(pending_eval_metrics)
-      wandb.finish()
+    log_metrics(pending_train_metrics)
+    log_metrics(pending_eval_metrics)
+    if cfg.wandb_project is not None: wandb.finish()
+    if log_file is not None: log_file.close()

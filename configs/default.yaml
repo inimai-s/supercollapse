@@ -9,10 +9,13 @@ exponent: null
 T: null  # number of training tokens
 T_eval: null  # number of validation tokens
 num_evals: 100
+eval_grad_stats: true  # false: evals only compute the test loss
+ema_gamma: null  # also evaluate a power-function EMA of the weights (`ema_test_loss`); 22 averages roughly the last 4% of training
 ds_path: null
 wandb_project: test
 wandb_tag: test
 wandb_mode: online
+log_path: null  # also write every logged row to this JSON-lines file
 arch: transformer
 shuffle: false
 seed: 0
