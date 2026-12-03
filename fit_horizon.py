@@ -4,7 +4,10 @@ usage: python fit_horizon.py RESULTS_DIR   (reads RESULTS_DIR/*.jsonl, writes fi
 """
 import glob
 import json
+import os
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 from itertools import product
 
 import matplotlib
@@ -14,26 +17,39 @@ import matplotlib.ticker
 import numpy as np
 from scipy.optimize import least_squares
 
-START_STEPS = [0, 30, 100, 300, 1000, 3000]  # fits ignore the evals before these steps
+START_TOKENS = [0, 1e5, 3e5, 1e6, 2e6, 3e6, 4e6, 5e6, 1e7]  # fits ignore the evals before this many training tokens
 MIN_POINTS = 10
 FRONTIER_POINTS = 1000
-PLOT_START_STEP = 1000  # the plots show the evals from this step on, with the fits that start there
+PLOT_START_TOKENS = 2e6  # the plots show the evals from this many tokens on, with the fits that start there
+PETAFLOP = 1e15 / 6  # tokens * params per petaflop of compute
 
 
 def load_runs(results_dir, metric):
-  """The eval curves of `metric` of every run, sorted by number of parameters."""
-  runs = []
+  """The eval curves of `metric` of every width (mean over its seeds), sorted by number of parameters."""
+  seed_runs = {}
   for path in glob.glob(f'{results_dir}/*.jsonl'):
     with open(path) as log_file:
       rows = [json.loads(line) for line in log_file if line.endswith('\n')]
     evals = [row for row in rows[1:] if metric in row and row['step'] > 0]
     if len(evals) < MIN_POINTS: continue
     config = rows[0]['config']
-    runs.append(dict(
-        width=config['D'], params=config['num_params'],
+    train_times = np.array([row['time'] for row in rows[1:] if 'train_loss' in row and 'time' in row])
+    train_seconds = float(train_times[-1]) if len(train_times) else float('nan')
+    gpu_path = path.replace('.jsonl', '.gpu')  # one nvidia-smi utilization sample per line
+    seed_runs.setdefault(config['D'], []).append(dict(
+        width=config['D'], params=config['num_params'], seed=config['seed'],
+        ms_per_step=float(np.median(np.diff(train_times)) * 1e3) if len(train_times) > 1 else float('nan'),
+        train_seconds=train_seconds,
+        gpu_util=float(np.median(np.loadtxt(gpu_path, ndmin=1)[-max(int(train_seconds) // 2, 1):])) if os.path.exists(gpu_path) else float('nan'),
         step=np.array([row['step'] for row in evals]), tokens=np.array([row['tokens'] for row in evals]),
         compute=np.array([row['compute'] for row in evals]) / 1e15,  # petaflops, as in the paper's fits
         loss=np.array([row[metric] for row in evals])))
+  runs = []
+  for seeds in seed_runs.values():  # the seeds of a width share their eval steps up to the shortest run
+    evals = min(len(seed['loss']) for seed in seeds)
+    runs.append({name: seeds[0][name] for name in ['width', 'params']} | dict(
+        seeds=sorted(seeds, key=lambda seed: seed['seed']), loss=np.mean([seed['loss'][:evals] for seed in seeds], axis=0),
+        **{name: seeds[0][name][:evals] for name in ['step', 'tokens', 'compute']}))
   return sorted(runs, key=lambda run: run['params'])
 
 
@@ -77,55 +93,105 @@ def fit_joint_law(tokens, params, loss):
                   np.log(max(loss.min() - offset, 1e-3) * np.median(params) ** beta), beta, offset])
   theta, residual = fit_log_least_squares(joint_law, inits, [-50, 0, -50, 0, 0], [100, 5, 100, 5, loss.min()],
                                           (tokens, params), loss)
+  error = joint_law(theta, tokens, params) - loss
   return dict(a=float(np.exp(theta[0])), alpha=float(theta[1]), b=float(np.exp(theta[2])), beta=float(theta[3]),
-              L0=float(theta[4]), rms_log_residual=residual)
+              L0=float(theta[4]), rms_log_residual=residual, r2=float(1 - error.var() / loss.var()),
+              rms_error=float(np.sqrt(np.mean(error ** 2))), max_error=float(np.abs(error).max()))
 
 
-def compute_frontier(runs, start_step):
-  """The lowest loss over the runs on a log grid of compute, and the parameter count that reaches it."""
-  curves = [(run, run['step'] >= start_step) for run in runs]
-  curves = [(run, kept) for run, kept in curves if kept.sum() >= 2]
-  if not curves: return np.array([]), np.array([]), np.array([])
-  compute_grid = np.logspace(np.log10(min(run['compute'][kept].min() for run, kept in curves)),
-                             np.log10(max(run['compute'][kept].max() for run, kept in curves)), FRONTIER_POINTS)
-  best_loss, best_params = np.full(FRONTIER_POINTS, np.inf), np.full(FRONTIER_POINTS, np.nan)
-  for run, kept in curves:
-    log_loss = np.interp(np.log(compute_grid), np.log(run['compute'][kept]), np.log(run['loss'][kept]),
-                         left=np.inf, right=np.inf)
-    with np.errstate(over='ignore'): better = np.exp(log_loss) < best_loss
-    best_loss[better], best_params[better] = np.exp(log_loss[better]), run['params']
-  covered = np.isfinite(best_loss)
-  return compute_grid[covered], best_loss[covered], best_params[covered]
+def joint_frontier(fit):
+  """The compute-optimal frontier of a joint fit: the lowest loss over params at fixed compute = 6 * tokens * params."""
+  alpha, beta, total = fit['alpha'], fit['beta'], fit['alpha'] + fit['beta']
+  ratio = fit['b'] * beta / (fit['a'] * alpha)  # at the optimum, params^beta = ratio * tokens^alpha
+  loss_scale = fit['a'] * ratio ** (alpha / total) + fit['b'] * ratio ** (-beta / total)
+  tokens_scale, tokens_exponent = ratio ** (-1 / alpha), beta / alpha  # optimal tokens = tokens_scale * params^tokens_exponent
+  horizon_exponent = total / alpha
+  return dict(
+      frontier=dict(offset=fit['L0'], scale=loss_scale * PETAFLOP ** (-alpha * beta / total), exponent=alpha * beta / total),
+      # compute = (params / scale)^exponent, as `scale` and `exponent` of the experiment configs
+      horizon=dict(scale=(tokens_scale / PETAFLOP) ** (-1 / horizon_exponent), exponent=horizon_exponent),
+      tokens=dict(scale=tokens_scale, exponent=tokens_exponent))
+
+
+def empirical_frontier(runs):
+  """The lowest loss over the widths on a log grid of compute, with the index of the winning run (as in the paper)."""
+  compute_min = min(run['compute'][run['tokens'] >= PLOT_START_TOKENS][0] for run in runs)
+  compute_grid = np.logspace(np.log10(compute_min), np.log10(max(run['compute'][-1] for run in runs)), FRONTIER_POINTS)
+  losses = np.array([np.interp(np.log(compute_grid), np.log(run['compute']), run['loss'], left=np.inf, right=np.inf)
+                     for run in runs])
+  reached = np.isfinite(losses.min(0))
+  return compute_grid[reached], losses.min(0)[reached], losses.argmin(0)[reached]
+
+
+def fit_empirical_horizon(runs):
+  """The paper's fit: compute = (params / scale)^exponent through the frontier points won by an interior width."""
+  compute_grid, frontier_loss, winner = empirical_frontier(runs)
+  fits = dict(ranges=[], horizon=[], optimal=[])
+  for index, run in enumerate(runs):
+    won = compute_grid[winner == index]
+    if len(won) == 0: continue
+    tokens_per_step, tokens_per_compute = run['tokens'][0] / run['step'][0], PETAFLOP / run['params']
+    fits['ranges'].append(dict(
+        width=run['width'], params=run['params'], compute_from=float(won.min()), compute_to=float(won.max()),
+        steps_from=float(won.min() * tokens_per_compute / tokens_per_step),
+        steps_to=float(won.max() * tokens_per_compute / tokens_per_step), trained_steps=int(run['step'][-1]),
+        cut_off=index in (0, len(runs) - 1)))  # the smallest and largest widths' ranges are not complete
+  interior = (winner > 0) & (winner < len(runs) - 1)
+  interior_widths = len(np.unique(winner[interior]))
+  if interior_widths < 2: return fits
+  log_params = np.log10(np.array([float(run['params']) for run in runs])[winner[interior]])
+  log_compute = np.log10(compute_grid[interior])
+  exponent, intercept = np.polyfit(log_params, log_compute, 1)
+  fits['horizon'].append(dict(scale=float(10 ** (-intercept / exponent)), exponent=float(exponent),
+                              r2=float(np.corrcoef(log_params, log_compute)[0, 1] ** 2), interior_widths=interior_widths))
+  for run in runs:
+    compute = (run['params'] / fits['horizon'][0]['scale']) ** exponent
+    tokens = compute * PETAFLOP / run['params']
+    fits['optimal'].append(dict(
+        width=run['width'], params=run['params'], compute=float(compute), tokens=float(tokens),
+        steps=float(tokens * run['step'][0] / run['tokens'][0]), trained_tokens=float(run['tokens'][-1]),
+        loss=float(np.interp(np.log(compute), np.log(run['compute']), run['loss'], right=np.nan))))
+  return fits
+
+
+def fit_start(runs, start_tokens):
+  """Every fit that ignores the evals before `start_tokens`."""
+  fits = dict(per_model=[], joint=[], frontier=[], horizon=[], optimal=[])
+  kept_runs = []
+  for run in runs:
+    kept = run['tokens'] >= start_tokens
+    if kept.sum() < MIN_POINTS: continue
+    kept_runs.append((run, kept))
+    fits['per_model'].append(dict(start_tokens=start_tokens, width=run['width'], points=int(kept.sum()),
+                                  **fit_power_law(run['tokens'][kept], run['loss'][kept])))
+  if len(kept_runs) < 3: return fits
+  tokens = np.concatenate([run['tokens'][kept] for run, kept in kept_runs])
+  params = np.concatenate([np.full(kept.sum(), float(run['params'])) for run, kept in kept_runs])
+  loss = np.concatenate([run['loss'][kept] for run, kept in kept_runs])
+  joint = fit_joint_law(tokens, params, loss)
+  fits['joint'].append(dict(start_tokens=start_tokens, widths=[run['width'] for run, _ in kept_runs],
+                            points=len(loss), **joint))
+  if min(joint['alpha'], joint['beta']) < 1e-6: return fits  # no finite optimum
+  derived = joint_frontier(joint)
+  fits['frontier'].append(dict(start_tokens=start_tokens, **derived['frontier']))
+  fits['horizon'].append(dict(start_tokens=start_tokens, **derived['horizon']))
+  for run, _ in kept_runs:
+    optimal_tokens = derived['tokens']['scale'] * run['params'] ** derived['tokens']['exponent']
+    fits['optimal'].append(dict(
+        start_tokens=start_tokens, width=run['width'], params=run['params'], tokens=float(optimal_tokens),
+        steps=float(optimal_tokens * run['step'][0] / run['tokens'][0]),
+        compute=float(optimal_tokens * run['params'] / PETAFLOP),
+        trained_tokens=float(run['tokens'][-1])))
+  return fits
 
 
 def fit_all(runs):
-  """Every fit, for every start step."""
-  fits = dict(per_model=[], joint=[], frontier=[], horizon=[])
-  for start_step in START_STEPS:
-    kept_runs = []
-    for run in runs:
-      kept = run['step'] >= start_step
-      if kept.sum() < MIN_POINTS: continue
-      kept_runs.append((run, kept))
-      fits['per_model'].append(dict(start_step=start_step, width=run['width'], points=int(kept.sum()),
-                                    **fit_power_law(run['tokens'][kept], run['loss'][kept])))
-    if len(kept_runs) >= 3:
-      tokens = np.concatenate([run['tokens'][kept] for run, kept in kept_runs])
-      params = np.concatenate([np.full(kept.sum(), float(run['params'])) for run, kept in kept_runs])
-      loss = np.concatenate([run['loss'][kept] for run, kept in kept_runs])
-      fits['joint'].append(dict(start_step=start_step, widths=[run['width'] for run, _ in kept_runs],
-                                points=len(loss), **fit_joint_law(tokens, params, loss)))
-    compute_grid, frontier_loss, frontier_params = compute_frontier(runs, start_step)
-    if len(compute_grid) == 0: continue
-    widths_on_frontier = sorted({run['width'] for run in runs if run['params'] in frontier_params})
-    fits['frontier'].append(dict(start_step=start_step, widths=widths_on_frontier,
-                                 **fit_power_law(compute_grid, frontier_loss)))
-    if len(widths_on_frontier) >= 2:
-      # compute = (params / scale)^exponent, as `scale` and `exponent` of the experiment configs
-      slope, intercept = np.polyfit(np.log(frontier_params), np.log(compute_grid), 1)
-      fits['horizon'].append(dict(start_step=start_step, widths=widths_on_frontier,
-                                  scale=float(np.exp(-intercept / slope)), exponent=float(slope)))
-  return fits
+  """Every fit, for every start (one process per start)."""
+  with ProcessPoolExecutor() as pool:
+    start_fits = list(pool.map(partial(fit_start, runs), START_TOKENS))
+  empirical = fit_empirical_horizon(runs)
+  return {name: sum((fits[name] for fits in start_fits), []) for name in start_fits[0]} | {
+      f'empirical_{name}': rows for name, rows in empirical.items()}
 
 
 def format_table(title, rows, columns):
@@ -137,19 +203,30 @@ def format_table(title, rows, columns):
 
 
 def format_fits(runs, fits):
-  run_rows = [dict(width=run['width'], params=run['params'], last_step=int(run['step'][-1]),
-                   evals=len(run['step']), last_loss=float(run['loss'][-1]))
-              for run in runs]
+  run_rows = [dict(width=run['width'], seed=seed['seed'], params=run['params'], last_step=int(seed['step'][-1]),
+                   evals=len(seed['step']), last_loss=float(seed['loss'][-1]), ms_per_step=seed['ms_per_step'],
+                   train_seconds=seed['train_seconds'], gpu_util=seed['gpu_util'])
+              for run in runs for seed in run['seeds']]
   return '\n\n'.join([
-      format_table('Runs', run_rows, ['width', 'params', 'last_step', 'evals', 'last_loss']),
+      format_table('Runs; every fit uses the mean loss over the seeds of a width (ms_per_step: median over the train steps; gpu_util: median % over the second half of training)', run_rows,
+                   ['width', 'seed', 'params', 'last_step', 'evals', 'last_loss', 'ms_per_step', 'train_seconds', 'gpu_util']),
+      format_table('Empirical frontier: the compute range (petaflops) where each width has the lowest loss', fits['empirical_ranges'],
+                   ['width', 'params', 'compute_from', 'compute_to', 'steps_from', 'steps_to', 'trained_steps', 'cut_off']),
+      format_table('Horizon (paper method): compute = (params / scale)^exponent, fit to the frontier of the interior widths',
+                   fits['empirical_horizon'], ['scale', 'exponent', 'r2', 'interior_widths']),
+      format_table('Optimal training length of the horizon (compute in petaflops; loss: of the run there)',
+                   fits['empirical_optimal'], ['width', 'params', 'compute', 'tokens', 'steps', 'trained_tokens', 'loss']),
+      '----- diagnostics: parametric fits (not used for the horizon) -----',
       format_table('Per model: loss = offset + scale * tokens^-exponent', fits['per_model'],
-                   ['start_step', 'width', 'points', 'offset', 'scale', 'exponent', 'rms_log_residual']),
-      format_table('Joint: loss = L0 + a * tokens^-alpha + b * params^-beta', fits['joint'],
-                   ['start_step', 'widths', 'L0', 'a', 'alpha', 'b', 'beta', 'rms_log_residual']),
-      format_table('Frontier: loss = offset + scale * compute^-exponent (compute in petaflops)', fits['frontier'],
-                   ['start_step', 'widths', 'offset', 'scale', 'exponent', 'rms_log_residual']),
-      format_table('Horizon: compute = (params / scale)^exponent', fits['horizon'],
-                   ['start_step', 'widths', 'scale', 'exponent']),
+                   ['start_tokens', 'width', 'points', 'offset', 'scale', 'exponent', 'rms_log_residual']),
+      format_table('Joint: loss = L0 + a * tokens^-alpha + b * params^-beta (errors in loss units)', fits['joint'],
+                   ['start_tokens', 'points', 'L0', 'a', 'alpha', 'b', 'beta', 'r2', 'rms_error', 'max_error']),
+      format_table('Frontier of the joint fit: loss = offset + scale * compute^-exponent (compute in petaflops)',
+                   fits['frontier'], ['start_tokens', 'offset', 'scale', 'exponent']),
+      format_table('Horizon of the joint fit (diagnostic): compute = (params / scale)^exponent', fits['horizon'],
+                   ['start_tokens', 'scale', 'exponent']),
+      format_table('Optimal training length of the joint fit (compute in petaflops)', fits['optimal'],
+                   ['start_tokens', 'width', 'params', 'tokens', 'steps', 'compute', 'trained_tokens']),
   ])
 
 
@@ -159,60 +236,68 @@ def find_fit(fits, **key):
 
 
 def describe_joint_fit(fits):
-  """The joint fit from PLOT_START_STEP as text."""
-  fit = find_fit(fits['joint'], start_step=PLOT_START_STEP)
+  """The joint fit from PLOT_START_TOKENS as text."""
+  fit = find_fit(fits['joint'], start_tokens=PLOT_START_TOKENS)
   if fit is None: return 'joint fit'
   return (f"joint fit: L0 + a t^-alpha + b p^-beta\nL0={fit['L0']:.3f}, a={fit['a']:.4g}, alpha={fit['alpha']:.3f}, "
           f"b={fit['b']:.4g}, beta={fit['beta']:.3f}")
 
 
 def plot_joint_fit(axis, run, fits, **style):
-  """Draw the joint fit from PLOT_START_STEP for one run, against compute."""
-  fit = find_fit(fits['joint'], start_step=PLOT_START_STEP)
+  """Draw the joint fit from PLOT_START_TOKENS for one run, against compute."""
+  fit = find_fit(fits['joint'], start_tokens=PLOT_START_TOKENS)
   if fit is None: return
-  shown = run['step'] >= PLOT_START_STEP
+  shown = run['tokens'] >= PLOT_START_TOKENS
   theta = [np.log(fit['a']), fit['alpha'], np.log(fit['b']), fit['beta'], fit['L0']]
   axis.plot(run['compute'][shown], joint_law(theta, run['tokens'][shown], float(run['params'])), **style)
 
 
 def plot_frontier(all_runs, all_fits, path):
-  """Loss against compute from PLOT_START_STEP on, one panel per metric, with the joint and frontier fits."""
-  figure, axes = plt.subplots(1, len(all_fits), figsize=(7.5 * len(all_fits), 6), sharey=True, squeeze=False)
-  for axis, (metric, fits) in zip(axes[0], all_fits.items()):
+  """Per metric: loss against compute with the empirical frontier, and the winning width's params against compute with the horizon fit."""
+  figure, axes = plt.subplots(2, len(all_fits), figsize=(7.5 * len(all_fits), 11), squeeze=False)
+  for (loss_axis, horizon_axis), (metric, fits) in zip(axes.T, all_fits.items()):
     runs = all_runs[metric]
-    for run, color in zip(runs, plt.cm.plasma(np.linspace(0, 0.9, len(runs)))):
-      shown = run['step'] >= PLOT_START_STEP
-      axis.plot(run['compute'][shown], run['loss'][shown], color=color, label=f"D={run['width']}")
-      plot_joint_fit(axis, run, fits, color=color, ls='--', lw=1)
-    axis.plot([], [], 'gray', ls='--', lw=1, label=describe_joint_fit(fits))
-    fit = find_fit(fits['frontier'], start_step=PLOT_START_STEP)
-    if fit is not None:
-      compute_grid, _, _ = compute_frontier(runs, PLOT_START_STEP)
-      axis.plot(compute_grid, power_law([np.log(fit['scale']), fit['exponent'], fit['offset']], compute_grid),
-                'k:', lw=2, label=f"frontier fit: {fit['offset']:.3f} + {fit['scale']:.3f} c^-{fit['exponent']:.3f}")
-    axis.set(xscale='log', xlabel='compute (petaflops)', ylabel=metric, title=f'{metric} from step {PLOT_START_STEP}')
-    axis.tick_params(labelleft=True)
-    axis.grid(alpha=0.3)
-    axis.legend(fontsize=9)
+    colors = plt.cm.plasma(np.linspace(0, 0.9, len(runs)))
+    compute_grid, frontier_loss, winner = empirical_frontier(runs)
+    for run, color in zip(runs, colors):
+      shown = run['tokens'] >= PLOT_START_TOKENS
+      loss_axis.plot(run['compute'][shown], run['loss'][shown], color=color, label=f"D={run['width']}" + (f" ({len(run['seeds'])} seeds)" if len(run['seeds']) > 1 else ''))
+    loss_axis.plot(compute_grid, frontier_loss, 'k:', lw=2, label='empirical frontier (lowest loss over the widths)')
+    params = np.array([float(run['params']) for run in runs])
+    horizon_axis.scatter(compute_grid, params[winner], c=colors[winner], s=8)
+    horizon_axis.plot([], [], 'o', color='gray', label='width with the lowest loss')
+    if fits['empirical_horizon']:
+      horizon, optimal = fits['empirical_horizon'][0], fits['empirical_optimal']
+      loss_axis.scatter([row['compute'] for row in optimal], [row['loss'] for row in optimal], c=colors, edgecolors='k',
+                        zorder=3, label='optimal training length of each width')
+      horizon_axis.plot((params / horizon['scale']) ** horizon['exponent'], params, 'k--',
+                        label=f"compute = (params / {horizon['scale']:.4g})^{horizon['exponent']:.3f}\n"
+                              f"fit to the {horizon['interior_widths']} interior widths, R2={horizon['r2']:.3f}")
+    loss_axis.set(xscale='log', xlabel='compute (petaflops)', ylabel=metric, title=f'{metric} from {PLOT_START_TOKENS:g} tokens')
+    horizon_axis.set(xscale='log', yscale='log', xlabel='compute (petaflops)', ylabel='parameters',
+                     title=f'{metric}: compute-optimal width')
+    for axis in (loss_axis, horizon_axis):
+      axis.grid(alpha=0.3)
+      axis.legend(fontsize=9)
   figure.tight_layout()
   figure.savefig(path, dpi=120)
   plt.close(figure)
 
 
 def plot_widths(all_runs, all_fits, path):
-  """Each width's loss against compute from PLOT_START_STEP on with the joint fit: a row per metric, a column per width."""
+  """Each width's loss against compute from PLOT_START_TOKENS on with the joint fit: a row per metric, a column per width."""
   columns = max(len(runs) for runs in all_runs.values())
   figure, axes = plt.subplots(len(all_fits), columns, figsize=(4.5 * columns, 4 * len(all_fits)), squeeze=False)
   for row_axes, (metric, fits) in zip(axes, all_fits.items()):
     for axis, run in zip(row_axes, all_runs[metric]):
-      shown = run['step'] >= PLOT_START_STEP
+      shown = run['tokens'] >= PLOT_START_TOKENS
       axis.plot(run['compute'][shown], run['loss'][shown], 'k', lw=2.5, alpha=0.35, label=metric)
       plot_joint_fit(axis, run, fits, color='r', ls='--', lw=1.5, label='joint fit')
       axis.set(xscale='log', xlabel='compute (petaflops)', title=f"D={run['width']}")
       axis.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
       axis.grid(alpha=0.3)
       axis.legend(fontsize=8)
-  figure.suptitle('\n'.join([f'from step {PLOT_START_STEP}'] + [
+  figure.suptitle('\n'.join([f'from {PLOT_START_TOKENS:g} tokens'] + [
       f'{metric} ' + describe_joint_fit(fits).replace('\n', ': ') for metric, fits in all_fits.items()]), fontsize=10)
   figure.tight_layout()
   figure.savefig(path, dpi=120)

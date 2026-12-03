@@ -154,6 +154,22 @@ def make_small_ds_loader(ds_path, split, seq_len, batch_size, rng):
     
     return get_batch(), n_tokens
 
+def load_sequences(ds_path, split, seq_len):
+    """All the sequences [N, seq_len] of a small dataset, in the order make_small_ds_loader reads them."""
+    tokens = np.memmap(f'{ds_path}/{split}.bin', dtype=np.uint8, mode='r')
+    return tokens[:len(tokens) // seq_len * seq_len].reshape(-1, seq_len)
+
+
+def device_batch(sequences, batch_counter, batch_size, rng):
+    """Batch number `batch_counter` of make_small_ds_loader, sliced from sequences that live on the device."""
+    n_batches = sequences.shape[0] // batch_size
+    if rng is None:
+        batch_id = batch_counter % n_batches
+    else:
+        batch_id = jax.random.randint(jax.random.fold_in(rng, batch_counter), shape=(), minval=0, maxval=n_batches)
+    return jax.lax.dynamic_slice_in_dim(sequences, batch_id * batch_size, batch_size)
+
+
 def make_ds_loader(ds_path: str, split: str, seq_len: int, batch_size: int, seed: int):
     """
     Main dispatcher for creating data loaders.
@@ -220,14 +236,26 @@ def make_loader(ds_path, seq_len, batch_size, split, rng):
         return make_ds_loader(ds_path, split, seq_len, batch_size, rng)
 
 
-def get_in_out(batch: jax.Array, pad_id: int = 0, task: str = "ntp"):
+def patchify(tokens, patch_size):
+    """Group flattened square images [B, side * side] into raster-ordered patches [B, S, patch_size ** 2]."""
+    if patch_size == 1: return tokens[..., None]
+    num_images, num_tokens = tokens.shape
+    side = round(num_tokens ** 0.5)
+    assert side * side == num_tokens and side % patch_size == 0, \
+        f'patch_size={patch_size} needs square images with side divisible by it, got {num_tokens} tokens'
+    grid = side // patch_size
+    patches = tokens.reshape(num_images, grid, patch_size, grid, patch_size).transpose(0, 1, 3, 2, 4)
+    return patches.reshape(num_images, grid * grid, patch_size ** 2)
+
+
+def get_in_out(batch: jax.Array, pad_id: int = 0, task: str = "ntp", patch_size: int = 1):
     """Returns input, output, and weights for a batch of examples."""
     # Assumes input of the form <BOS> <IDs> <EOS> for eval.
     # in our datasets, <BOS> is 0, same as pad_id.
     # by masking out loss on pad_id, we also mask out loss on <BOS> as wanted.
     if task == "ntp":
-        x = batch # [B, L]
-        y = jnp.pad(x[:, 1:], ((0, 0), (0, 1)), constant_values=pad_id) # shift x by 1 along L axis
+        x = patchify(batch, patch_size) # [B, L, P]
+        y = jnp.pad(x[:, 1:], ((0, 0), (0, 1), (0, 0)), constant_values=pad_id) # shift x by 1 patch along L axis
         weights = jnp.where(y != pad_id, 1, 0).astype(jnp.float32)
         return x, y, weights
     elif task == "regression":

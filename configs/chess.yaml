@@ -15,6 +15,7 @@ model:
   D: 128
   mlp_expansion: 1
   L: 128
+  patch_size: 1
   N: 3
   dtype: null
   V: 64

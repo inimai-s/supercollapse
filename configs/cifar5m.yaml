@@ -5,7 +5,7 @@ defaults:
 num_evals: 1000
 B: 512
 T: 1_000_000_000
-T_eval: 2_048_000
+T_eval: 128_000  # 2k test images
 ds_path: cifar5m
 wandb_project: picodo
 wandb_tag: cifar5m
@@ -14,7 +14,7 @@ wandb_mode: online
 model:
   D: 128
   mlp_expansion: 1
-  L: 1024
+  L: 64  # 8x8 patches of 4x4 pixels
   N: 3
   dtype: null
   V: 256

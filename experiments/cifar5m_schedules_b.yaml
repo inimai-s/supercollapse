@@ -20,7 +20,7 @@ parameters:
     value: 3
   
   "model.L":
-    value: 1024
+    value: 64
 
   "model.D":
     values: [768, 1280, 2048]

@@ -10,8 +10,9 @@ T: null  # number of training tokens
 T_eval: null  # number of validation tokens
 num_evals: 100
 eval_grad_stats: true  # false: evals only compute the test loss
-ema_gamma: null  # also evaluate a power-function EMA of the weights (`ema_test_loss`); 22 averages roughly the last 4% of training
+ema_gamma: 22  # also evaluate a power-function EMA of the weights
 ds_path: null
+data_on_gpu: true  # keep training set on GPU
 wandb_project: test
 wandb_tag: test
 wandb_mode: online
@@ -19,7 +20,7 @@ log_path: null  # also write every logged row to this JSON-lines file
 arch: transformer
 shuffle: false
 seed: 0
-precision: tf32  # set bf16 for faster compute (Transformer only)
+precision: bf16  # set tf32 for higher precision
 
 model: # GPT2-small (124M params)
   base_D: 128  # model/embed dim  = qkv dim
@@ -27,16 +28,18 @@ model: # GPT2-small (124M params)
   match_mup_at_D: null
   mlp_expansion: 4
   dh: 64  # head dim
-  L: 768  # sequence length
+  L: 768  # sequence length (in patches)
+  patch_size: 4  # transformer only
   N: 3  # number of transformer block layers
+  base_N: 3  # depth at which residual_mult changes nothing
   V: 50257  # vocab size
   embed_init_std: 0.1
   init_std_mult: 1
   fsdp_enabled: false
   dtype: null  # set automatically from `precision`
   scale_by_depth: true  # MLP only
-  branch_scale: one  # transformer residual branch multiplier: one | inv_depth (1 / N) | inv_sqrt_depth (1 / sqrt(N))
-  flash_attn: false  # cuDNN flash attention; requires precision=bf16 and an NVIDIA GPU
+  residual_mult: null  # residual multiplier: null (1) | depth_mup (sqrt(base_N / N), also on the block weights' lr) | complete_p (base_N / N)
+  flash_attn: true  # cuDNN flash attention; requires precision=bf16
 opt:
   B: 512  # batch size for both training and validation
   B_max: 16384 # max micro batch size to determine when to use gradient accumulation

@@ -7,30 +7,38 @@ from omegaconf.dictconfig import DictConfig
 
 class TransformerDecoder(nnx.Module):
   def __init__(self, cfg: DictConfig, rngs: nnx.Rngs):
-    self.embed = nnx.Embed(num_embeddings=cfg.V, features=cfg.D, embedding_init=fsdp_init('embedding', cfg), rngs=rngs)
+    self.vocab_size = cfg.V
+    self.patch_len = cfg.patch_size ** 2  # tokens per patch
+    # one embedding table and one readout per position inside the patch
+    self.embed = nnx.Embed(num_embeddings=self.patch_len*cfg.V, features=cfg.D, embedding_init=fsdp_init('embedding', cfg), rngs=rngs)
     self.pos_embed = nnx.Embed(num_embeddings=cfg.L, features=cfg.D, embedding_init=fsdp_init('embedding', cfg), rngs=rngs)
     self.blocks = [TransformerBlock(cfg, rngs) for _ in range(cfg.N)]
     self.out_ln = nnx.RMSNorm(cfg.D, use_scale=False, dtype=cfg.dtype, rngs=rngs)
-    self.readout = nnx.Linear(in_features=cfg.D, out_features=cfg.V, use_bias=False, kernel_init=fsdp_init('zero', cfg), dtype=cfg.dtype, rngs=rngs)
+    self.readout = nnx.Linear(in_features=cfg.D, out_features=self.patch_len*cfg.V, use_bias=False, kernel_init=fsdp_init('zero', cfg), dtype=cfg.dtype, rngs=rngs)
   
   @nnx.jit
-  def get_features(self, x):
-    # Token + positional embedding
-    h = self.embed(x) + self.pos_embed(jnp.arange(x.shape[1])[None, ...])  # [B, S, D]
+  def get_features(self, patches):  # [B, S, P]
+    # Patch embedding (sum over the tokens of the patch, variance-preserving) + positional embedding
+    token_ids = patches + self.vocab_size * jnp.arange(self.patch_len)
+    patch_embed = self.embed(token_ids).sum(axis=-2) / self.patch_len ** 0.5
+    h = patch_embed + self.pos_embed(jnp.arange(patches.shape[1])[None, ...])  # [B, S, D]
     for block in self.blocks:
       h = block(h)
     return h
   
   @nnx.jit
-  def get_features_and_logits(self, x):
-    h = self.get_features(x)
-    return h, self.readout(self.out_ln(h)).astype(jnp.float32)
+  def get_features_and_logits(self, patches):
+    h = self.get_features(patches)
+    return h, self.get_logits(h)
 
-  def __call__(self, x):  # [B, S]
-    h = self.get_features(x)
-    h = self.out_ln(h)
+  def get_logits(self, h):
+    """Logits [B, S, P, V] for every token of the next patch."""
     # logits (and hence the loss) are always float32, also under bf16 mixed precision
-    return self.readout(h).astype(jnp.float32)  # [B, S, O] where O is either cfg.O or cfg.V
+    logits = self.readout(self.out_ln(h)).astype(jnp.float32)
+    return logits.reshape(*h.shape[:2], self.patch_len, self.vocab_size)
+
+  def __call__(self, patches):  # [B, S, P]
+    return self.get_logits(self.get_features(patches))
 
 
 class Attention(nnx.Module):
@@ -93,7 +101,7 @@ class TransformerBlock(nnx.Module):
     self.attn = Attention(cfg, rngs)
     self.ln2 = nnx.RMSNorm(cfg.D, use_scale=False, dtype=cfg.dtype, rngs=rngs)
     self.mlp = Mlp(cfg, rngs)
-    self.branch_multiplier = {'one': 1, 'inv_depth': 1 / cfg.N, 'inv_sqrt_depth': cfg.N ** -0.5}[cfg.branch_scale]
+    self.branch_multiplier = {None: 1, 'depth_mup': (cfg.base_N / cfg.N) ** 0.5, 'complete_p': cfg.base_N / cfg.N}[cfg.residual_mult]
     
   def __call__(self, x):  # [B, S, D]
     h = self.ln1(x)
