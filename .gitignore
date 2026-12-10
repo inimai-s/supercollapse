@@ -3,3 +3,6 @@ outputs/
 wandb/
 *.jsonl*
 *.gpu*
+writeup.txt
+*.ckpt
+*.pkl

@@ -136,7 +136,7 @@ def train_and_evaluate(cfg: DictConfig):
         base_lr *= cfg.opt.embed_lr_mult
       elif 'readout' in param_name: 
         base_lr *= cfg.opt.readout_lr_mult
-      elif cfg.arch == 'transformer' and cfg.model.residual_mult == 'depth_mup':
+      elif cfg.arch == 'transformer' and cfg.model.residual_mult == 'depth_mup' and 'blocks' in param_name:
         base_lr *= (cfg.model.base_N / cfg.model.N) ** 0.5  # Depth-muP with Adam: the block weights' lr also scales as 1 / sqrt(N)
       if not cfg.opt.mup:
         return base_lr
@@ -237,6 +237,14 @@ def train_and_evaluate(cfg: DictConfig):
     if use_ema: ema_params = ema_update(ema_params, params, step)
     return params, opt_state, ema_params, {'train_loss': loss_sum / accum_steps}
 
+  start_step, tau = 0, 0
+  ema_params = params if use_ema else None
+  if cfg.resume_path is not None:  # continue a finished run for more steps (same config, larger T)
+    with open(cfg.resume_path, 'rb') as ckpt_file: ckpt = pickle.load(ckpt_file)
+    params, opt_state, ema_params = jax.device_put((ckpt['params'], ckpt['opt_state'], ckpt['ema_params']))
+    start_step, tau = ckpt['step'] + 1, ckpt['tau']
+    print(f"Resuming from step {start_step} of {cfg.resume_path}")
+
   # start wandb and the local log
   config = utils.flatten_dict(cfg)
   config['num_params'] = num_params
@@ -244,12 +252,15 @@ def train_and_evaluate(cfg: DictConfig):
   if cfg.wandb_project is not None:
     wandb.init(project=cfg.wandb_project, config=config, mode=cfg.wandb_mode, tags=[cfg.wandb_tag])
   log_file = None
+  start_time = time.perf_counter()
   if cfg.log_path is not None:
     os.makedirs(os.path.dirname(cfg.log_path) or '.', exist_ok=True)
-    log_file = open(cfg.log_path, 'w')
-    log_file.write(json.dumps({'config': config}) + '\n')
-
-  start_time = time.perf_counter()
+    if cfg.resume_path is not None:  # append to the log of the run being continued, keeping its clock
+      with open(cfg.log_path) as old_log: start_time -= json.loads(old_log.readlines()[-1])['time']
+      log_file = open(cfg.log_path, 'a')
+    else:
+      log_file = open(cfg.log_path, 'w')
+      log_file.write(json.dumps({'config': config}) + '\n')
 
   def log_metrics(metrics):
     """Log a row of metrics to wandb and to the local JSON-lines file."""
@@ -263,11 +274,9 @@ def train_and_evaluate(cfg: DictConfig):
   # training loop
   pending_train_metrics = None
   pending_eval_metrics = None
-  tau = 0
   prev_features = None
   prev_logits = None
-  ema_params = params if use_ema else None
-  pbar = tqdm(range(num_train_steps))
+  pbar = tqdm(range(start_step, num_train_steps))
   
   eval_steps = set(
       [int(i) for i in jnp.linspace(0, num_train_steps-1, cfg.num_evals//2)] + 
@@ -322,5 +331,10 @@ def train_and_evaluate(cfg: DictConfig):
 
     log_metrics(pending_train_metrics)
     log_metrics(pending_eval_metrics)
+    if cfg.ckpt_path is not None:  # the final state, so that the run can be continued with resume_path
+      os.makedirs(os.path.dirname(cfg.ckpt_path) or '.', exist_ok=True)
+      with open(cfg.ckpt_path, 'wb') as ckpt_file:
+        pickle.dump(dict(params=jax.device_get(params), opt_state=jax.device_get(opt_state), ema_params=jax.device_get(ema_params),
+                         step=num_train_steps - 1, tau=tau), ckpt_file)
     if cfg.wandb_project is not None: wandb.finish()
     if log_file is not None: log_file.close()

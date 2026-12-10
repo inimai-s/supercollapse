@@ -1,0 +1,19 @@
+results/depth_scaling_D128/alpha_1overN: envelope E0=3.7758 k=0.116 e=0.1971; horizon c = (p / 1.539e+06)^3.091, r2=0.978, depths [3, 6, 8, 9, 12, 15, 18]
+  N3   c*=0.0185 PF = step 997  gap -0.0069  
+  N6   c*=0.0583 PF = step 1767  gap +0.0008  
+  N8   c*=0.1338 PF = step 3135  gap +0.0028  
+  N9   c*=0.2045 PF = step 4304  gap +0.0041  
+  N12  c*=0.4970 PF = step 8016  gap +0.0029  
+  N15  c*=1.2214 PF = step 15965  gap +0.0002  
+  N18  c*=2.2431 PF = step 24649  gap +0.0010  
+  N21  c*=4.2197 PF = step 39999  gap -0.0035  CENSORED (tangency outside the run, clipped)
+  N24  c*=5.3995 PF = step 44999  gap -0.0032  CENSORED (tangency outside the run, clipped)
+results/depth_scaling_D128/alpha_1overN: envelope E0=3.7897 k=0.1016 e=0.2265; horizon c = (p / 1.505e+06)^4.306, r2=0.996, depths [6, 8, 9, 12, 15, 18]
+  N6   c*=0.0353 PF = step 1069  gap -0.0042  
+  N8   c*=0.0919 PF = step 2153  gap +0.0008  
+  N9   c*=0.1304 PF = step 2744  gap +0.0030  
+  N12  c*=0.4159 PF = step 6708  gap +0.0032  
+  N15  c*=1.2219 PF = step 15972  gap +0.0008  
+  N18  c*=2.6311 PF = step 28913  gap +0.0014  
+  N21  c*=4.2197 PF = step 39999  gap -0.0033  CENSORED (tangency outside the run, clipped)
+  N24  c*=5.3995 PF = step 44999  gap -0.0031  CENSORED (tangency outside the run, clipped)

@@ -9,23 +9,37 @@ class TransformerDecoder(nnx.Module):
   def __init__(self, cfg: DictConfig, rngs: nnx.Rngs):
     self.vocab_size = cfg.V
     self.patch_len = cfg.patch_size ** 2  # tokens per patch
-    # one embedding table and one readout per position inside the patch
-    self.embed = nnx.Embed(num_embeddings=self.patch_len*cfg.V, features=cfg.D, embedding_init=fsdp_init('embedding', cfg), rngs=rngs)
+    self.embed_dim = cfg.embed_dim  # None: one embedding table and one readout per position inside the patch
+    if self.embed_dim is None:
+      self.embed = nnx.Embed(num_embeddings=self.patch_len*cfg.V, features=cfg.D, embedding_init=fsdp_init('embedding', cfg), rngs=rngs)
+    else:  # one shared intensity table of width embed_dim, and a projection of the concatenated patch
+      self.value_embed = nnx.Embed(num_embeddings=cfg.V, features=self.embed_dim, embedding_init=fsdp_init('embedding', cfg), rngs=rngs)
+      self.patch_proj = nnx.Linear(in_features=self.patch_len*self.embed_dim, out_features=cfg.D, use_bias=False, kernel_init=fsdp_init('patch_proj', cfg), dtype=cfg.dtype, rngs=rngs)
     self.pos_embed = nnx.Embed(num_embeddings=cfg.L, features=cfg.D, embedding_init=fsdp_init('embedding', cfg), rngs=rngs)
     self.blocks = [TransformerBlock(cfg, rngs) for _ in range(cfg.N)]
     self.out_ln = nnx.RMSNorm(cfg.D, use_scale=False, dtype=cfg.dtype, rngs=rngs)
-    self.readout = nnx.Linear(in_features=cfg.D, out_features=self.patch_len*cfg.V, use_bias=False, kernel_init=fsdp_init('zero', cfg), dtype=cfg.dtype, rngs=rngs)
+    if self.embed_dim is None:
+      self.readout = nnx.Linear(in_features=cfg.D, out_features=self.patch_len*cfg.V, use_bias=False, kernel_init=fsdp_init('zero', cfg), dtype=cfg.dtype, rngs=rngs)
+    else:  # mirrored: a projection to embed_dim values per token, and one shared readout to the vocabulary
+      self.readout_proj = nnx.Linear(in_features=cfg.D, out_features=self.patch_len*self.embed_dim, use_bias=False, kernel_init=fsdp_init('zero', cfg), dtype=cfg.dtype, rngs=rngs)
+      self.readout_vocab = nnx.Linear(in_features=self.embed_dim, out_features=cfg.V, use_bias=False, kernel_init=fsdp_init('readout_vocab', cfg), dtype=cfg.dtype, rngs=rngs)
   
   @nnx.jit
   def get_features(self, patches):  # [B, S, P]
-    # Patch embedding (sum over the tokens of the patch, variance-preserving) + positional embedding
-    token_ids = patches + self.vocab_size * jnp.arange(self.patch_len)
-    patch_embed = self.embed(token_ids).sum(axis=-2) / self.patch_len ** 0.5
-    h = patch_embed + self.pos_embed(jnp.arange(patches.shape[1])[None, ...])  # [B, S, D]
+    h = self.embed_patches(patches) + self.pos_embed(jnp.arange(patches.shape[1])[None, ...])  # [B, S, D]
     for block in self.blocks:
       h = block(h)
     return h
   
+  def embed_patches(self, patches):  # [B, S, P] -> [B, S, D]
+    """Patch embedding (per-position tables summed, variance-preserving; or the shared table projected) + positional embedding."""
+    if self.embed_dim is None:
+      token_ids = patches + self.vocab_size * jnp.arange(self.patch_len)
+      patch_embed = self.embed(token_ids).sum(axis=-2) / self.patch_len ** 0.5
+    else:
+      patch_embed = self.patch_proj(self.value_embed(patches).reshape(*patches.shape[:2], -1))
+    return patch_embed + self.pos_embed(jnp.arange(patches.shape[1])[None, ...])
+
   @nnx.jit
   def get_features_and_logits(self, patches):
     h = self.get_features(patches)
@@ -34,8 +48,11 @@ class TransformerDecoder(nnx.Module):
   def get_logits(self, h):
     """Logits [B, S, P, V] for every token of the next patch."""
     # logits (and hence the loss) are always float32, also under bf16 mixed precision
-    logits = self.readout(self.out_ln(h)).astype(jnp.float32)
-    return logits.reshape(*h.shape[:2], self.patch_len, self.vocab_size)
+    if self.embed_dim is None:
+      logits = self.readout(self.out_ln(h))
+    else:
+      logits = self.readout_vocab(self.readout_proj(self.out_ln(h)).reshape(*h.shape[:2], self.patch_len, self.embed_dim))
+    return logits.astype(jnp.float32).reshape(*h.shape[:2], self.patch_len, self.vocab_size)
 
   def __call__(self, patches):  # [B, S, P]
     return self.get_logits(self.get_features(patches))
@@ -137,6 +154,10 @@ def fsdp_init(layer_type: str, cfg: DictConfig):
       return partition_fn(kernel_init, ("data", None))
     case "zero":  # [D, O]
       return partition_fn(zero_init, ("data", None))
+    case "patch_proj":  # [P * d, D]: unit-variance per input, like the sum of the per-position tables
+      return partition_fn(jax.nn.initializers.normal(stddev=cfg.init_std_mult / (cfg.patch_size ** 2 * cfg.embed_dim) ** 0.5), (None, "data"))
+    case "readout_vocab":  # [d, V]: nonzero so that the zero-initialized readout_proj gets a gradient
+      return partition_fn(jax.nn.initializers.normal(stddev=cfg.init_std_mult / cfg.embed_dim ** 0.5), (None, None))
     case _:
       raise ValueError(f"unrecognized layer type: {layer_type}")
 

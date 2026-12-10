@@ -1,0 +1,13 @@
+Finished runs: final ema_test_loss (mean over the seeds), compute in petaflops, timing as the mean over the seeds
+          size        params         seeds         steps       compute    final_loss      seed_std   ms_per_step  train_seconds      gpu_util
+             3       1335296             1          3944       0.25884        3.9453           nan        3.0816         57.64            85
+             6       2514944             1          9051        1.1188        3.9013           nan        4.3311        170.55          97.5
+             9       3694592             1         14992        2.7224        3.8792           nan         5.948        311.15            97
+            12       4874240             1         21565        5.1666        3.8616           nan         7.774        324.25          89.5
+            15       6053888             1         28659        8.5278        3.8498           nan         9.282        434.73            95
+            18       7233536             1         36200        12.871         3.841           nan        10.756        672.47          91.5
+            21       8413184             1         44137        18.252        3.8342           nan        12.504        789.37          93.5
+
+Final loss = offset + scale * compute^-exponent
+        offset         scale      exponent  rms_log_residual
+        3.6111       0.29368      0.095536    0.00016159

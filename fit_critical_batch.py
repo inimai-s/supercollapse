@@ -217,7 +217,7 @@ def plot_result(runs, result, same_width_results, path, summary=False):
 if __name__ == '__main__':
   results_dir, horizon_fits_path = sys.argv[1], sys.argv[2]
   with open(horizon_fits_path) as fits_file:
-    horizons = {row['width']: row['tokens'] for row in json.load(fits_file)[METRIC]['optimal']
+    horizons = {row.get('size', row.get('width')): row['tokens'] for row in json.load(fits_file)[METRIC]['optimal']
                 if row['start_tokens'] == HORIZON_START_TOKENS}
   all_runs = load_runs(results_dir)
   results = []

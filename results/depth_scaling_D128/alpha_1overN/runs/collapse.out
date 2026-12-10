@@ -1,0 +1,29 @@
+Finished runs: final ema_test_loss (mean over the seeds), compute in petaflops, timing as the mean over the seeds
+          size        params         seeds         steps       compute    final_loss      seed_std   ms_per_step  train_seconds      gpu_util
+             3        376832             1           912        0.0169        4.0282           nan        3.0119        48.911            69
+             6        671744             1          2502      0.082613        3.9677           nan         4.176        88.742            36
+             8        868352             1          3916       0.16714        3.9446           nan         5.171        117.54            70
+             9        966656             1          4722       0.22436        3.9361           nan        5.5232        124.03            72
+            12       1261568             1          7515       0.46599        3.9132           nan        6.8825        164.47            67
+            15       1556480             1         10842       0.82948        3.8977           nan        8.2909        475.13            60
+            18       1851392             1         14676        1.3355        3.8874           nan        9.9825        618.17            59
+            21       2146304             1         18995        2.0039        3.8755           nan        12.157        616.18             0
+            24       2441216             1         23780        2.8533        3.8685           nan        14.799        851.66            57
+
+Final loss = offset + scale * compute^-exponent
+        offset         scale      exponent  rms_log_residual
+        3.6804       0.21303       0.12015    0.00016425
+Finished runs: final ema_test_loss (mean over the seeds), compute in petaflops, timing as the mean over the seeds
+          size        params         seeds         steps       compute    final_loss      seed_std   ms_per_step  train_seconds      gpu_util
+             6        671744             1          2502      0.082613        3.9677           nan         4.176        88.742            36
+             8        868352             1          3916       0.16714        3.9446           nan         5.171        117.54            70
+             9        966656             1          4722       0.22436        3.9361           nan        5.5232        124.03            72
+            12       1261568             1          7515       0.46599        3.9132           nan        6.8825        164.47            67
+            15       1556480             1         10842       0.82948        3.8977           nan        8.2909        475.13            60
+            18       1851392             1         14676        1.3355        3.8874           nan        9.9825        618.17            59
+            21       2146304             1         18995        2.0039        3.8755           nan        12.157        616.18             0
+            24       2441216             1         23780        2.8533        3.8685           nan        14.799        851.66            57
+
+Final loss = offset + scale * compute^-exponent
+        offset         scale      exponent  rms_log_residual
+         3.682       0.21142         0.121    0.00017418

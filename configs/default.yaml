@@ -17,6 +17,8 @@ wandb_project: test
 wandb_tag: test
 wandb_mode: online
 log_path: null  # also write every logged row to this JSON-lines file
+ckpt_path: null  # save the final params, optimizer and EMA state here
+resume_path: null  # continue the run saved there (same config, larger T); appends to log_path
 arch: transformer
 shuffle: false
 seed: 0
@@ -33,6 +35,7 @@ model: # GPT2-small (124M params)
   N: 3  # number of transformer block layers
   base_N: 3  # depth at which residual_mult changes nothing
   V: 50257  # vocab size
+  embed_dim: null  # factored embedding: shared (V, embed_dim) table -> (patch_size^2 * embed_dim, D) projection, and the mirrored readout; null: one (patch_size^2 * V, D) table and readout
   embed_init_std: 0.1
   init_std_mult: 1
   fsdp_enabled: false
